@@ -23,10 +23,10 @@ from pathlib import Path
 # 1. PATHS
 # =============================================================================
 # Root directory of the BIDS dataset.
-# DATA_ROOT = Path("/scratch/data/2024FreeViewingMSCOCO")
-DATA_ROOT = Path(
-    r"C:\Users\chris\Documents\ArbeitUni\VIS_S-CCS\FreeViewing\BIDS"
-)  # TBD: Delete later
+DATA_ROOT = Path("/scratch/data/2024FreeViewingMSCOCO")
+# DATA_ROOT = Path(
+#    r"C:\Users\chris\Documents\ArbeitUni\VIS_S-CCS\FreeViewing\BIDS"
+# )  # TBD: Delete later
 
 # If the ET (or EEG+ET) events input file is within a derivative folder, specify which one
 # If raw data should be used set it to None
@@ -67,7 +67,10 @@ SUBJECTS = ["all"]
 SCREEN_RES = [1920, 1080]
 SCREEN_SIZE_MM = [552, 307]  # in mm (width, height)
 SCREEN_DIST_MM = 729  # in mm
-IMAGE_SIZE_PX = [947, 710]  # stimulus image size in px (width, height), centred on the screen
+IMAGE_SIZE_PX = [
+    947,
+    710,
+]  # stimulus image size in px (width, height), centred on the screen
 
 # Preprocessing
 # =============================================================================
@@ -160,7 +163,9 @@ QUALITY_SUBDIR = "quality"
 ACCURACY_METHOD = "largest_overlap"
 
 # trigger texts of the experiment (script.opensesame)
-DOT_LABEL = "Fixation dot shown"  # fixation dot (also matches "... again due to recalibration")
+DOT_LABEL = (
+    "Fixation dot shown"  # fixation dot (also matches "... again due to recalibration")
+)
 STIM_LABEL = "Stimulus image shown"  # stimulus image onset
 STIM_END_LABEL = "Stimulus end"  # end of the stimulus presentation
 
