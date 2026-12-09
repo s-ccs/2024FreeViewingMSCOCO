@@ -2,18 +2,21 @@
 report.py: HTML report generation.
 
 Structure of the generated report:
-    Left sidebar navigation + table of contents, and five sections:
+    Left sidebar navigation + table of contents, and seven sections:
         1. Overview          -> meta + summary statistics (before/after)
-        2. Blink             -> blink-saccade flagging, main sequence (highlighted), window
-        3. Fixation Merger   -> eye-trace carousel, algorithm, thresholds, data changes
-        4. Summary Plots     -> 2x3 before/after comparison, 2x3 after merge, dropout note
-        5. Config            -> collapsible dump of config.py values
+        2. Data Quality      -> data source (file, sampling frequency), accuracy + precision (method, measures, plots)
+        3. Blink             -> blink-saccade flagging, main sequence (highlighted), window
+        4. Fixation Merger   -> eye-trace carousel, algorithm, thresholds, data changes
+        5. Summary Plots     -> 2x3 before/after comparison, 2x3 after merge, dropout note
+        6. Config            -> collapsible dump of config.py values
+        7. References        -> bibliography
 
 Public:
     compute_stats(), generate_report()
 Helpers:
     _fig_to_base64(), _render_table(), _render_comparison_table(),
-    _render_carousel(), _render_config()
+    _render_carousel(), _render_config(), _render_quality_table(), _plot_to_b64(),
+    _plot_to_html(), _accuracy_plot_html(), _render_quality()
 """
 
 import base64
@@ -26,7 +29,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from . import config
-from .config import BLINK_WINDOW_MS, A_MIN, T_MIN_FIX
+from .config import BLINK_WINDOW_MS, A_MIN, T_MIN_FIX, GAZE_TOLERANCE_PX, GAZE_HOLD_MS
 from .plotting import (
     plot_summary,
     plot_summary_comparison,
@@ -34,6 +37,14 @@ from .plotting import (
     plot_eye_trace_pre_post_processing,
 )
 from .graphs import reset_dropout_stats, get_dropout_stats
+from .et_quality import (
+    ACCURACY_METHODS,
+    EYE_LABELS,
+    TOLERANCE_DEG,
+    plot_fixation_dot_accuracy,
+    plot_fixation_dot_positions,
+    plot_precision_violin,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -145,17 +156,22 @@ def _render_comparison_table(section_title: str, before: dict, after: dict) -> s
 
 
 def _render_carousel(carousel_id: str, slides: list) -> str:
-    """Render an image carousel from a list of (label, base64_png) tuples."""
+    """Render an image carousel from a list of (label, base64_png) tuples.
+    A slide with base64_png = None shows "Not available." instead of an image."""
     if not slides:
         return "<p class='plot-caption'>No eye-trace figures available.</p>"
 
     track = ""
     dots = ""
     for i, (label, b64) in enumerate(slides):
+        if b64 is None:
+            content = "<p class='plot-caption'>Not available.</p>"
+        else:
+            content = f'<img src="data:image/png;base64,{b64}" alt="{label}">'
         track += f"""
             <div class="carousel-slide">
                 <p class="slide-label">{label}</p>
-                <img src="data:image/png;base64,{b64}" alt="{label}">
+                {content}
             </div>"""
         active = " active" if i == 0 else ""
         dots += (
@@ -229,6 +245,133 @@ def _render_config() -> str:
             <table><tbody>{rows}</tbody></table>
         </details>
     </div>"""
+
+
+# =============================================================================
+# Data quality (accuracy, precision)
+# =============================================================================
+def _render_quality_table(summary: pd.DataFrame, measures: dict, n_label: str) -> str:
+    """Render quality measures (output of `summarize_quality`) as a table: one row per measure and eye, values in deg."""
+    rows = ""
+    for measure, label in measures.items():
+        for _, r in summary[summary["measure"] == measure].iterrows():
+            rows += (
+                f"<tr><td>{label}</td><td>{EYE_LABELS.get(r['eye'], r['eye'])}</td>"
+                f"<td>{r['count']:.0f}</td><td>{r['mean']:.3f}</td><td>{r['50%']:.3f}</td>"
+                f"<td>{r['std']:.3f}</td><td>{r['min']:.3f}</td><td>{r['max']:.3f}</td></tr>"
+            )
+    if not rows:
+        return "<p class='plot-caption'>No values available.</p>"
+    return f"""
+    <div class="stat-block wide"><table class="quality">
+        <thead><tr><th>Measure (deg)</th><th>Eye</th><th>{n_label}</th><th>Mean</th>
+            <th>Median</th><th>SD</th><th>Min</th><th>Max</th></tr></thead>
+        <tbody>{rows}</tbody></table></div>"""
+
+
+def _plot_to_b64(plot_function, df: pd.DataFrame, **kwargs) -> str | None:
+    """Draw one quality plot as base64 PNG, or None if it cannot be drawn."""
+    try:
+        fig = plot_function(df, out_path=None, **kwargs)
+    except (ValueError, KeyError) as e:
+        logger.warning(f"Plot not available in the report: {e}")
+        return None
+    b64 = _fig_to_base64(fig)
+    plt.close(fig)
+    return b64
+
+
+def _plot_to_html(plot_function, df: pd.DataFrame, alt: str, **kwargs) -> str:
+    """One quality plot in a plot block, or a note if it cannot be drawn."""
+    b64 = _plot_to_b64(plot_function, df, **kwargs)
+    if b64 is None:
+        return "<p class='plot-caption'>Plot not available.</p>"
+    img = f'<img src="data:image/png;base64,{b64}" alt="{alt}">'
+    return f'<div class="plot-block">{img}</div>'
+
+
+def _accuracy_plot_html(
+    plot_function, acc: pd.DataFrame, method: str, name: str
+) -> str:
+    """Accuracy plot as carousel: left eye, right eye, both eyes (overlaid).
+    Eyes that the accuracy method does not give get a note instead of a plot."""
+    eyes = ACCURACY_METHODS[method]["eyes"]  # e.g. ["left"] for "gaze_contingency"
+    slides = []
+    eye_choices = [("Left eye", "left"), ("Right eye", "right"), ("Both eyes", "all")]
+    for label, by_eye in eye_choices:
+        available = len(eyes) == 2 if by_eye == "all" else by_eye in eyes
+        if not available:
+            only = " and ".join(eyes)
+            label += (
+                f" — not available with ACCURACY_METHOD = '{method}' (only {only} eye)"
+            )
+            slides.append((label, None))
+        else:
+            slides.append((label, _plot_to_b64(plot_function, acc, by_eye=by_eye)))
+    return _render_carousel(f"carousel-{name.lower().replace(' ', '-')}", slides)
+
+
+def _render_quality(quality: dict | None) -> str:
+    """Render the data quality section: data source, accuracy and precision (method, measures, plots)."""
+    if quality is None:
+        return (
+            "<div class='note'>Quality measures were not computed in this run "
+            "(run main.py with <code>--steps all</code> to include them).</div>"
+        )
+
+    acc, prec, summary = quality["accuracy"], quality["precision"], quality["summary"]
+    sfreq = quality["sfreq"]
+    method = quality["accuracy_method"]
+
+    source = _render_table(
+        "Data source",
+        {
+            "File": quality["source_file"],
+            "Sampling frequency (Hz)": f"{sfreq:g}",
+        },
+    )
+
+    return f"""
+            <div class="stats-grid">{source}</div>
+
+            <h3>Accuracy at the fixation dot</h3>
+            <div class="note"><strong>Note:</strong> during the experiment, only the
+                <strong>left eye</strong> was used to decide whether the gaze was accurate
+                enough to continue: a trial only started after the left-eye gaze stayed
+                within {GAZE_TOLERANCE_PX} px (≈ {TOLERANCE_DEG:.2f}°) of the fixation dot
+                for more than {GAZE_HOLD_MS} ms; otherwise the eye tracker was recalibrated.
+            </div>
+            <p class="plot-caption">Angular distance (deg) between the gaze position when the
+                participant supposedly looks at the fixation dot and the actual fixation dot
+                (screen centre), one value per trial and eye.<br>
+                <strong>Fixation selection</strong> (<code>ACCURACY_METHOD = "{method}"</code>):
+                {ACCURACY_METHODS[method]["description"]}</p>
+            {_render_quality_table(summary, {"accuracy": "Accuracy"}, n_label="Trials")}
+            <h3>Accuracy per trial</h3>
+            {_accuracy_plot_html(
+                plot_fixation_dot_accuracy, acc, method, "Accuracy histogram"
+            )}
+            <h3>Gaze positions relative to the fixation dot</h3>
+            {_accuracy_plot_html(
+                plot_fixation_dot_positions, acc, method, "Gaze positions"
+            )}
+
+            <h3>Precision</h3>
+            <p class="plot-caption">Per EyeLink fixation and eye, from the gaze samples within
+                the fixation:</p>
+            <ul class="plot-caption">
+                <li><strong>SD</strong> = root mean square of the angular distances between the
+                    samples and the mean position of the fixation</li>
+                <li><strong>RMS-S2S</strong> = root mean square of the angular distances between
+                    consecutive samples</li>
+            </ul>
+            <div class="note"><strong>Note:</strong> RMS-S2S depends on the sampling frequency of the data
+                (here {sfreq:g} Hz, from <code>{quality["source_file"]}</code>). For eye-tracking signals, in which
+                consecutive samples are correlated, a lower sampling frequency gives higher RMS-S2S values.
+                Compare RMS-S2S only between recordings with the same sampling frequency.</div>
+            {_render_quality_table(summary, {"sd_deg": "SD", "rms_s2s_deg": "RMS-S2S"}, n_label="Fixations")}
+            <h3>Precision per fixation</h3>
+            {_plot_to_html(plot_precision_violin, prec, "Precision violin plot")}"""
 
 
 # =============================================================================
@@ -333,6 +476,10 @@ details[open] > summary::before { content: "\\25BC  "; }
 .dropout td:last-child { font-weight: normal; }
 .dropout tr.range-row td { font-style: italic; }
 .dropout th, .dropout td { text-align: left; }
+/* quality tables: numbers right-aligned, measure and eye left, no bold last column */
+.quality th, .quality td { text-align: right; }
+.quality th:nth-child(-n+2), .quality td:nth-child(-n+2) { text-align: left; }
+.quality td:last-child { font-weight: normal; }
 """
 
 _JS = """
@@ -389,6 +536,7 @@ def _render_html(
     dropout_html,
     config_html,
     references_html,
+    quality_html,
 ) -> str:
     """Assemble the full HTML report string."""
     title = subject_id.replace("sub-", "Subject ")
@@ -404,11 +552,12 @@ def _render_html(
     nav = """
         <nav>
             <a href="#sec-overview">1 · Overview</a>
-            <a href="#sec-blink">2 · Blink</a>
-            <a href="#sec-merger">3 · Eye-movement selection</a>
-            <a href="#sec-summary">4 · Summary Plots</a>
-            <a href="#sec-config">5 · Config</a>
-            <a href="#sec-references">6 · References</a>
+            <a href="#sec-quality">2 · Data Quality</a>
+            <a href="#sec-blink">3 · Blink</a>
+            <a href="#sec-merger">4 · Eye-movement selection</a>
+            <a href="#sec-summary">5 · Summary Plots</a>
+            <a href="#sec-config">6 · Config</a>
+            <a href="#sec-references">7 · References</a>
         </nav>"""
 
     body = f"""
@@ -421,8 +570,13 @@ def _render_html(
             <div class="stats-grid">{stats_grid}</div>
         </section>
 
+        <section id="sec-quality">
+            <h2><span class="sec-num">2</span> · Data Quality</h2>
+            {quality_html}
+        </section>
+
         <section id="sec-blink">
-            <h2><span class="sec-num">2</span> · Blink Saccades</h2>
+            <h2><span class="sec-num">3</span> · Blink Saccades</h2>
             <p class="plot-caption">
                 Saccades that fall within a time window of ±{merge_info['blink_window']:.0f} ms
                 around a blink event are flagged as <strong>blink saccades</strong>
@@ -437,7 +591,7 @@ def _render_html(
         </section>
 
         <section id="sec-merger">
-            <h2><span class="sec-num">3</span> · Fixation Merger</h2>
+            <h2><span class="sec-num">4</span> · Fixation Merger</h2>
             <p class="plot-caption">
                 Two-step procedure following <a href="#sec-references">Hooge et al. (2022)</a>: first, implausibly small
                 saccades (and non-binocular saccades, if BINOCULARITY_CRITERION=True) are dropped; then consecutive fixations of the same eye that are now no longer separated by such a saccade are merged if they are close in time and space. 
@@ -461,7 +615,7 @@ def _render_html(
         </section>
 
         <section id="sec-summary">
-            <h2><span class="sec-num">4</span> · Summary Plots</h2>
+            <h2><span class="sec-num">5</span> · Summary Plots</h2>
             <div class="plot-block">
                 <h3>Summary plots: before vs. after preprocessing</h3>
                 <p class="plot-caption">
@@ -484,13 +638,13 @@ def _render_html(
         </section>
 
         <section id="sec-config">
-            <h2><span class="sec-num">5</span> · Config</h2>
+            <h2><span class="sec-num">6</span> · Config</h2>
             <p class="plot-caption">Configuration used for this run (<code>config.py</code>).</p>
             <div class="stats-grid">{config_html}</div>
         </section>
 
         <section id="sec-references">
-            <h2><span class="sec-num">6</span> · References</h2>
+            <h2><span class="sec-num">7</span> · References</h2>
             <div class="stats-grid">{references_html}</div>
         </section>"""
 
@@ -532,6 +686,7 @@ def generate_report(
     fix_dur_max: float = 1000,
     sac_dur_max: float = 120,
     include_blink_sac: bool | str = True,
+    quality: dict | None = None,
 ):
     """
     Generate a self-contained, navigable HTML report for one subject.
@@ -547,6 +702,8 @@ def generate_report(
         fix_dur_max (float, optional): Upper bound for fixation duration (ms). Defaults to 1000.
         sac_dur_max (float, optional): Upper bound for saccade duration (ms). Defaults to 120.
         include_blink_sac (bool | str): Blink-saccade handling for the summary main sequence.
+        quality (dict, optional): output of `run_quality` in main.py (accuracy, precision, summary, source file,
+            sampling frequency, accuracy method, number of trials). Defaults to None (section shows a note).
     """
     logger.info("Computing stats...")
     stats_before = compute_stats(events_raw)
@@ -640,6 +797,10 @@ def generate_report(
         "d_sac": n_sac_after - n_sac_before,
     }
 
+    # --- Section 2: data quality ---
+    logger.info("Generating data quality section...")
+    quality_html = _render_quality(quality)
+
     logger.info(f"[{subject_id}] Rendering HTML report...")
     html = _render_html(
         subject_id=subject_id,
@@ -654,6 +815,7 @@ def generate_report(
         config_html=_render_config(),
         dropout_html=_render_dropout_table(dropout_stats),
         references_html=_render_references(),
+        quality_html=quality_html,
     )
 
     out_file = Path(out_path) / f"{subject_id}_report.html"
