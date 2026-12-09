@@ -1,53 +1,17 @@
 """
-et_quality.py
--------------
-Eye-tracking data quality measures for the free-viewing dataset.
-Runs SEPARATELY from the preprocessing pipeline (main.py); it only reads config.py, graphs.py and
-plotting.py for shared settings, colours and eye mappings.
+Free-viewing eye-tracking pipeline. Per subject: quality measures -> preprocessing
+(+ report) -> visualisation. Settings: config.py. Run from the project root:
 
-Measures
---------
-1. Accuracy  — angular distance (deg) between the mean gaze position during the 650 ms that passed the
-               gaze-contingency test and the fixation dot (screen centre). One value per trial and eye.
-               Input: proc-clean_raw.fif with gaze samples and triggers
-               (e.g. derivatives/custom-preprocessing/sub-XXX/ses-001/eeg/...proc-clean_raw.fif).
-2. Precision — SD and RMS-S2S (deg) of the gaze samples within each EyeLink fixation (EFIX).
-               One value per fixation and eye. Input: raw EyeLink .asc file.
+    python -m scripts.et_preprocessing.main                          (all steps)
+    python -m scripts.et_preprocessing.main --subjects 005 --overwrite
+    python -m scripts.et_preprocessing.main --steps quality --subjects 005
+    python -m scripts.et_preprocessing.main --steps visualisation --show_plots
 
-Inputs
-------
-Both input folders must be given. Files are found by subject ID anywhere below them (recursive):
-- --fif-dir    : 'sub-XXX*proc-clean_raw.fif'
-- --asc-dir    : 'sub-XXX*.asc'
-
-Outputs (per subject, in <out-dir>/sub-XXX/ses-001/QUALITY_SUBDIR/)
--------
-- <stem>_accuracy.tsv      one row per trial and eye
-- <stem>_precision.tsv     one row per fixation and eye
-- <stem>_quality.tsv       describe() per eye and measure (count, mean, std, min, 25%, 50%, 75%, max)
-- plots/                   accuracy histogram, fixation positions, precision violin plot, precision map
-plus one file for all subjects: <out-dir>/quality_summary.tsv
-<out-dir> defaults to config.DATA_ROOT/derivatives/QUALITY_DERIVATIVE.
-
-Usage
------
-From repository root:
-python -m scripts.et_preprocessing.et_quality --fif-dir <folder> --asc-dir <folder> [--subjects 005 006] [--steps accuracy]
-                     [--out-dir <folder>] [--show_plots]
-
-Example (local BIDS copy):
-python -m scripts.et_preprocessing.et_quality --subjects 005 006 007
-    --fif-dir    C:/.../BIDS/derivatives/custom-preprocessing
-    --asc-dir    C:/.../BIDS
-
-Logging: --log-level DEBUG | INFO | WARNING | ERROR (default: INFO)
+--overwrite redoes preprocessing + report even if the merged TSV exists.
 """
 
-import argparse
-import io
 import logging
 import os
-import re
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -55,27 +19,26 @@ import numpy as np
 import pandas as pd
 import mne.io
 
-from . import config
-from .config import SCREEN_DIST_MM, SCREEN_RES, SCREEN_SIZE_MM
+from .config import (
+    SCREEN_DIST_MM,
+    SCREEN_RES,
+    SCREEN_SIZE_MM,
+    IMAGE_SIZE_PX,
+    DOT_LABEL,
+    STIM_LABEL,
+    STIM_END_LABEL,
+    GAZE_TOLERANCE_PX,
+    GAZE_HOLD_MS,
+    GAZE_CHANNELS,
+)
 from .graphs import EYE_COLORS
 from .plotting import EYE_MAPPING, GAZE_MAPPING
 
 logger = logging.getLogger(__name__)
 
 
-# Settings
+# Settings (derived values and labels only; adjustable settings are in config.py)
 # =============================================================================
-# Output location
-QUALITY_DERIVATIVE = "et-quality"
-QUALITY_SUBDIR = "eeg"
-
-# Experiment
-DOT_LABEL = "Fixation dot shown"  # trigger text of the fixation dot (also matches "... again due to recalibration")
-STIM_LABEL = "Stimulus image shown"  # trigger text of the stimulus image
-GAZE_TOLERANCE_PX = 44  # gaze criterion of `wait_for_centre_gaze` in script.opensesame
-HOLD_S = 0.650  # gaze must stay inside the radius for > 650 ms; taken from `wait_for_centre_gaze` in script.opensesame
-IMAGE_SIZE_PX = (947, 710)  # stimulus image size (w, h), centred on the screen
-
 CX, CY = (
     SCREEN_RES[0] / 2,
     SCREEN_RES[1] / 2,
@@ -86,135 +49,131 @@ PRECISION_LABELS = {"sd_deg": "SD (deg)", "rms_s2s_deg": "RMS-S2S (deg)"}
 
 
 # =============================================================================
-# Command line
+# Loading and preprocessing
 # =============================================================================
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Eye-tracking data quality: accuracy (fixation dot) and precision (SD, RMS-S2S).",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=__doc__,
-    )
-    parser.add_argument(
-        "--steps",
-        choices=["accuracy", "precision", "all"],
-        default="all",
-        help="Which measures to compute. Default: all",
-    )
-    parser.add_argument(
-        "--subjects",
-        nargs="+",
-        default=["all"],
-        metavar="ID",
-        help="subject IDs, e.g. --subjects 005 006. Default: all subjects found in --fif-dir and --asc-dir.",
-    )
-    parser.add_argument(
-        "--fif-dir",
-        required=True,
-        type=Path,
-        help="Folder with the proc-clean_raw.fif files (gaze samples + triggers). Searched recursively for 'sub-XXX*proc-clean_raw.fif'.",
-    )
-    parser.add_argument(
-        "--asc-dir",
-        required=True,
-        type=Path,
-        help="Folder with the EyeLink .asc files. Searched recursively for 'sub-XXX*.asc'.",
-    )
-    parser.add_argument(
-        "--out-dir",
-        default=Path(config.DATA_ROOT) / "derivatives" / QUALITY_DERIVATIVE,
-        type=Path,
-        help=f"Output folder. Default: {Path(config.DATA_ROOT) / 'derivatives' / QUALITY_DERIVATIVE} (from config.py).",
-    )
-    parser.add_argument(
-        "--show_plots",
-        action="store_true",
-        help="If set, display figures. Otherwise figures are only saved.",
-    )
-    parser.add_argument(
-        "--log-level",
-        default="INFO",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-        type=str.upper,
-        metavar="LEVEL",
-        help="Logging verbosity level. Default: INFO.",
-    )
-    return parser.parse_args()
-
-
-def _find_file(folder: Path, pattern: str, exclude: str | None = None) -> Path | None:
-    """First file below `folder` (recursive) matching `pattern`, ignoring names that contain `exclude`."""
-    hits = sorted(
-        p
-        for p in Path(folder).rglob(pattern)
-        if exclude is None or exclude not in p.name
-    )
-    if len(hits) > 1:
-        logger.warning(
-            f"Several files match '{pattern}' in '{folder}', using '{hits[0]}'"
-        )
-    return hits[0] if hits else None
-
-
-def subject_paths(
-    subject_id: str, fif_dir: Path, asc_dir: Path, out_root: Path
-) -> dict:
+def load_data(path: Path) -> mne.io.BaseRaw:
     """
-    Return all relevant paths for one subject.
+    Load an eye-tracking recording as an MNE Raw object.
 
-    fif        : first 'sub-XXX*proc-clean_raw.fif' below `fif_dir`, or None
-    asc        : first 'sub-XXX*.asc' below `asc_dir`, or None
-    out_dir    : <out_root>/sub-XXX/ses-001/QUALITY_SUBDIR
-    """
-
-    fif = _find_file(fif_dir, f"sub-{subject_id}*proc-clean_raw.fif")
-    asc = _find_file(asc_dir, f"sub-{subject_id}*.asc")
-    out_dir = Path(out_root) / f"sub-{subject_id}" / config.SESSION / QUALITY_SUBDIR
-
-    return {
-        "fif": fif,
-        "asc": asc,
-        "out_dir": out_dir,
-        "accuracy_tsv": out_dir / f"sub-{subject_id}_accuracy.tsv",
-        "precision_tsv": out_dir / f"sub-{subject_id}_precision.tsv",
-        "quality_tsv": out_dir / f"sub-{subject_id}_quality.tsv",
-        "plots_dir": out_dir / config.PLOTS_SUBDIR,
-    }
-
-
-def load_preprocess_fif_samples(fif_path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    Load the eye-tracking samples and the trigger annotations from a proc-clean_raw.fif file.
-
+    Args:
+        path (Path): proc-clean_raw.fif (preprocessed, 250 Hz) or EyeLink .asc file (raw, 1000 Hz).
     Returns:
-        samples (pd.DataFrame): one row per sample; gaze/pupil channels and 'time' (s, same clock as the annotations)
-        triggers (pd.DataFrame): 'ET_trigger=...' annotations with 'onset' (s), 'description', 'block', 'trial'
+        mne.io.BaseRaw: gaze/pupil channels and annotations (fixations, saccades, blinks, triggers).
     """
-    # Load the fif file
-    raw = mne.io.read_raw_fif(fif_path, preload=False)
+    path = Path(path)
+    if path.suffix == ".asc":
+        return mne.io.read_raw_eyelink(path, verbose="error")
+    return mne.io.read_raw_fif(path, preload=False, verbose="error")
 
-    # get the samples
-    picks = [
-        "xpos_left",
-        "ypos_left",
-        "pupil_left",
-        "xpos_right",
-        "ypos_right",
-        "pupil_right",
-    ]  # Do i need 'pupil_left' and 'pupil_right' for this analysis? I think we only need the gaze positions, but let's keep them for now
-    samples = pd.DataFrame(raw.get_data(picks=picks).T, columns=picks)
-    samples["time"] = raw.times + raw.first_time
 
-    # get the trigger events from the annotations
-    ann = raw.annotations
-    events = ann.to_data_frame()
-    events["onset"] = ann.onset
-    triggers = events[events["description"].str.startswith("ET_trigger=")].copy()
-    triggers["block"] = triggers["description"].str.extract(r"block=(\d+)").astype(int)
-    triggers["trial"] = (
-        triggers["description"].str.extract(r"trial=(-?\d+)").astype(int)
+def preprocess(raw: mne.io.BaseRaw) -> pd.DataFrame:
+    """
+    Convert an MNE Raw object to a single DataFrame with all events and samples.
+
+    Args:
+        raw (mne.io.BaseRaw): gaze/pupil channels and annotations (fixations, saccades, blinks, triggers).
+    Returns:
+        pd.DataFrame: all events and samples, sorted by time, with NaN where a column does not apply.
+    """
+
+    # annotations: onset, duration, description, ch_names
+    annot = pd.DataFrame(
+        {
+            "onset": raw.annotations.onset,
+            "duration": raw.annotations.duration,
+            "description": raw.annotations.description,
+            "ch_names": raw.annotations.ch_names,
+        }
     )
 
-    return samples, triggers
+    # samples: onset, trial_type, xpos_left, ypos_left, xpos_right, ypos_right
+    samples = pd.DataFrame(raw.get_data(picks=GAZE_CHANNELS).T, columns=GAZE_CHANNELS)
+    samples.insert(0, "onset", raw.times + raw.first_time)
+    samples.insert(1, "trial_type", "sample")
+
+    # check for the Eye Tracking events; they carry the prefix 'ET_' (in the fif file only)
+    prefix = (
+        "ET_" if any(d.startswith("ET_") for d in raw.annotations.description) else ""
+    )
+
+    # triggers: block and trial numbers
+    triggers = annot[annot["description"].str.startswith(prefix + "trigger=")].copy()
+    triggers["block"] = (
+        triggers["description"].str.extract(r"block=(\d+)", expand=False).astype(int)
+    )
+    triggers["trial"] = (
+        triggers["description"].str.extract(r"trial=(-?\d+)", expand=False).astype(int)
+    )
+    triggers["trial_type"] = "trigger"
+
+    # fixations per eye: average gaze position was already taken from samples during the fixation
+    # from the annotations: trial_type, eye, onset, duration, end_time
+    fixations = annot[annot["description"] == prefix + "fixation"].copy()
+    fixations = fixations.drop(columns="description")
+    fixations["trial_type"] = "fixation"
+    fixations["eye"] = fixations["ch_names"].apply(
+        lambda ch: "L" if "xpos_left" in ch else "R"
+    )
+    fixations["end_time"] = fixations["onset"] + fixations["duration"]
+    # from the samples, compute the average gaze position during each fixation (NaN if no samples in the fixation)
+    t = samples["onset"].to_numpy()
+    fix_avg_x, fix_avg_y = [], []
+    for fix in fixations.itertuples():
+        # first sample of the fixation, and one past its last sample (t is sorted)
+        i0 = np.searchsorted(t, fix.onset, side="left")
+        i1 = np.searchsorted(t, fix.end_time, side="right")
+        if fix.eye == "L":
+            x_col, y_col = "xpos_left", "ypos_left"
+        else:
+            x_col, y_col = "xpos_right", "ypos_right"
+
+        fix_avg_x.append(samples[x_col].iloc[i0:i1].mean())
+        fix_avg_y.append(samples[y_col].iloc[i0:i1].mean())
+
+    fixations["fix_avg_x"], fixations["fix_avg_y"] = fix_avg_x, fix_avg_y
+
+    # trial windows: last fixation dot (after a possible recalibration) -> stimulus end ---
+    dots = triggers[triggers["description"].str.contains(DOT_LABEL)]
+    stim_ends = triggers[triggers["description"].str.contains(STIM_END_LABEL)]
+    stim_ends = stim_ends.rename(columns={"onset": "window_end"})
+    windows = dots.groupby(["block", "trial"], as_index=False)["onset"].max()
+    windows = windows.rename(columns={"onset": "window_start"})
+    windows = windows.merge(
+        stim_ends[["block", "trial", "window_end"]], on=["block", "trial"]
+    ).sort_values("window_start")
+
+    def add_block_trial(df):
+        """Help function to add block and trial numbers to a DataFrame of events or samples."""
+        df["block"] = np.nan
+        df["trial"] = np.nan
+        for w in windows.itertuples(index=False):
+            in_window = (df["onset"] >= w.window_start) & (df["onset"] <= w.window_end)
+            df.loc[in_window, ["block", "trial"]] = [w.block, w.trial]
+        return df
+
+    samples, fixations = add_block_trial(samples), add_block_trial(fixations)
+
+    # everything in one DataFrame (NaN where a column does not apply), sorted by time
+    events = pd.concat([triggers, fixations, samples], ignore_index=True).drop(
+        columns="ch_names"
+    )
+    events = events.sort_values("onset", kind="stable").reset_index(drop=True)
+    events[["block", "trial"]] = events[["block", "trial"]].astype("Int64")
+    events["trial_type"] = events["trial_type"].astype("category")
+    cols = [
+        "onset",
+        "duration",
+        "end_time",
+        "trial_type",
+        "eye",
+        "block",
+        "trial",
+        "fix_avg_x",
+        "fix_avg_y",
+        *GAZE_CHANNELS,
+        "description",
+    ]
+    return events[cols]
 
 
 # =============================================================================
@@ -277,55 +236,69 @@ def px_angular_distance_deg(x1, y1, x2, y2):
 # =============================================================================
 # Accuracy at the fixation dot
 # =============================================================================
-def fixation_cross_accuracy(
-    samples: pd.DataFrame,
-    triggers: pd.DataFrame,
+def fixation_dot_windows(triggers: pd.DataFrame) -> pd.DataFrame:
+    """
+    One window per trial: from the LAST fixation dot (after a possible recalibration) to the stimulus onset.
+
+    Args:
+        triggers (pd.DataFrame): trigger rows of `preprocess` (columns 'onset', 'description', 'block', 'trial').
+    Returns:
+        pd.DataFrame: one row per trial (block, trial, dot_onset, stim_onset)
+    """
+    dots = triggers[triggers["description"].str.contains(DOT_LABEL)].rename(
+        columns={"onset": "dot_onset"}
+    )
+    stims = triggers[triggers["description"].str.contains(STIM_LABEL)].rename(
+        columns={"onset": "stim_onset"}
+    )
+
+    # pair every fixation dot with the stimulus of the SAME block and trial
+    windows = stims[["block", "trial", "stim_onset"]].merge(
+        dots[["block", "trial", "dot_onset"]], on=["block", "trial"]
+    )
+
+    # several dots for one stimulus (recalibration) -> only take the last one
+    windows = windows.groupby(["block", "trial", "stim_onset"], as_index=False).agg(
+        dot_onset=("dot_onset", "max")
+    )
+    return windows[["block", "trial", "dot_onset", "stim_onset"]]
+
+
+def fixation_cross_accuracy_gaze_contingency(
+    events: pd.DataFrame,
     target_x=CX,
     target_y=CY,
 ) -> pd.DataFrame:
     """
-    Accuracy at the fixation dot, based on the gaze-contingency test of the experiment.
+    Accuracy from the samples that passed the gaze-contingency test of the experiment.
 
-    Per trial, the window from the LAST fixation dot (after a possible recalibration) to the stimulus onset is
-    searched for the moment the test was passed: LEFT-eye samples within GAZE_TOLERANCE_PX of the screen centre
-    for more than HOLD_S without interruption (as in `wait_for_centre_gaze`, script.opensesame).
-    Accuracy = angular distance (deg) between the mean gaze position of these samples and the fixation dot.
-    Trials in which the test is not found in the samples get no row.
+    Per trial (last fixation dot -> stimulus onset): select the first set of consecutive LEFT-eye
+    samples within GAZE_TOLERANCE_PX of the centre, with an aggregated duration > GAZE_HOLD_MS.
+    Accuracy = angular distance (deg) between the samples mean and the fixation dot.
 
     Args:
-        samples (pd.DataFrame): output of `load_preprocess_fif_samples` (columns 'time', 'xpos_left', 'ypos_left', ...).
-        triggers (pd.DataFrame): output of `load_preprocess_fif_samples` (columns 'onset', 'description', 'block', 'trial').
+        events (pd.DataFrame): output of `preprocess` (samples, fixations and triggers).
         target_x, target_y (float): position of the fixation dot in px. Defaults to the screen centre.
 
     Returns:
-        pd.DataFrame: one row per trial and eye (block, trial, dot_onset, stim_onset, eye, gaze_x, gaze_y, accuracy)
+        pd.DataFrame: one row per trial; cols = [block, trial, dot_onset, stim_onset, eye,
+            gaze_x, gaze_y, accuracy]
     """
-    # find the fixation dot and stimulus events, and the fixation events
-    dots = triggers[triggers["description"].str.contains("Fixation dot shown")].rename(
-        columns={"onset": "dot_onset"}
-    )
-    stims = triggers[
-        triggers["description"].str.contains("Stimulus image shown")
-    ].rename(columns={"onset": "stim_onset"})
-
-    fixation_windows = stims[["block", "trial", "stim_onset"]].merge(
-        dots[["block", "trial", "dot_onset"]], on=["block", "trial"]
-    )
-    fixation_windows = fixation_windows.groupby(
-        ["block", "trial", "stim_onset"], as_index=False
-    ).agg(dot_onset=("dot_onset", "max"))
+    samples = events[events["trial_type"] == "sample"]
+    triggers = events[events["trial_type"] == "trigger"]
 
     accuracies = []
-    for block, trial, dot_onset, stim_onset in fixation_windows[
-        ["block", "trial", "dot_onset", "stim_onset"]
-    ].itertuples(index=False):
+    for block, trial, dot_onset, stim_onset in fixation_dot_windows(
+        triggers
+    ).itertuples(index=False):
         in_window = samples[
-            (samples["time"] > dot_onset) & (samples["time"] < stim_onset)
+            (samples["onset"] > dot_onset) & (samples["onset"] < stim_onset)
         ].copy()
 
         # gaze contingency test: find the time when the gaze was inside the GAZE_TOLERANCE_PX radius around the center for > 650 ms
         # distance of every LEFT-eye sample to the fixation dot (the test used the left eye)
-        # QUESTION: Should we use the left eye only, or the average of both eyes? The opensesame script used the left eye only.
+        # TODO: find a solution for the right eye. The experiment only tested the left
+        #       eye, so this method only gives the left eye (see the eye loop below).
         in_window["distance"] = np.sqrt(
             (in_window["xpos_left"] - target_x) ** 2
             + (in_window["ypos_left"] - target_y) ** 2
@@ -335,22 +308,23 @@ def fixation_cross_accuracy(
         # take the time
         start_time = None
         end_time = None
-        for time, dot_fixated in in_window[["time", "dot_fixated"]].itertuples(
+        for time, dot_fixated in in_window[["onset", "dot_fixated"]].itertuples(
             index=False
         ):
             if dot_fixated:
                 if start_time is None:
                     start_time = time
-                elif time - start_time > HOLD_S:
+                elif time - start_time > GAZE_HOLD_MS / 1000:
                     end_time = time
                     acc_samples = in_window[
-                        (in_window["time"] >= start_time)
-                        & (in_window["time"] <= end_time)
+                        (in_window["onset"] >= start_time)
+                        & (in_window["onset"] <= end_time)
                     ]
 
                     # accuracy = angular distance between the mean gaze position and the fixation dot,
                     # one row per eye (long format, as expected by the plots and the summary)
-                    # QUESTION: add the right eye as well? -> add ("R", "xpos_right", "ypos_right") to the list
+                    # TODO (right eye): e.g. add ("R", "xpos_right", "ypos_right")
+                    # (same time window; the right eye itself was not tested)
                     for eye, x_col, y_col in [("L", "xpos_left", "ypos_left")]:
                         gaze_x = acc_samples[x_col].mean()
                         gaze_y = acc_samples[y_col].mean()
@@ -363,7 +337,11 @@ def fixation_cross_accuracy(
                                 "eye": eye,
                                 "gaze_x": gaze_x,
                                 "gaze_y": gaze_y,
-                                "accuracy": float(px_angular_distance_deg(gaze_x, gaze_y, target_x, target_y)),
+                                "accuracy": float(
+                                    px_angular_distance_deg(
+                                        gaze_x, gaze_y, target_x, target_y
+                                    )
+                                ),
                             }
                         )
                     break
@@ -374,76 +352,157 @@ def fixation_cross_accuracy(
     return accuracies_df
 
 
-# =============================================================================
-# Precision from the raw asc file
-# =============================================================================
-def read_asc_samples_and_fixations(asc_path) -> tuple[pd.DataFrame, pd.DataFrame]:
+def fixation_cross_accuracy_largest_overlap(
+    events: pd.DataFrame,
+    target_x=CX,
+    target_y=CY,
+) -> pd.DataFrame:
     """
-    # Legacy function???
-    Read binocular gaze samples and EyeLink fixation events (EFIX) from an EyeLink .asc file.
+    Accuracy from the EyeLink fixation with the largest overlap (per eye).
 
-    Sample lines:  time  x_L  y_L  pupil_L  x_R  y_R  pupil_R  flags   (missing values = '.')
-    EFIX lines:    EFIX (End of FIXation)  eye  start  end  duration  x  y  pupil
+    Per trial and eye: the fixation that overlaps [last fixation dot, stimulus onset)
+    the most.
+    Accuracy = angular distance (deg) between its mean position (whole fixation) and the fixation dot.
+    Not checked against the gaze contigency criterion.
+
+    Args:
+        events (pd.DataFrame): output of `preprocess` (samples, fixations and triggers).
+        target_x, target_y (float): position of the fixation dot in px. Defaults to the screen centre.
 
     Returns:
-        samples (pd.DataFrame): time (ms, tracker clock), x_L, y_L, x_R, y_R (px, NaN if missing)
-        fixations (pd.DataFrame): eye ('L'/'R'), start, end (ms, tracker clock), duration (ms), fix_avg_x, fix_avg_y (px)
+        pd.DataFrame: one row per trial and eye (block, trial, dot_onset, stim_onset, eye, gaze_x, gaze_y, accuracy,
+            plus onset, duration and overlap (s) of the selected fixation)
     """
-    sample_lines, efix_lines = [], []
-    with open(asc_path, "r", errors="replace") as f:
-        for line in f:
-            if line[:1].isdigit():
-                sample_lines.append(line)
-            elif line.startswith("EFIX"):
-                efix_lines.append(line)
+    fixations = events[events["trial_type"] == "fixation"]
+    triggers = events[events["trial_type"] == "trigger"]
 
-    samples = pd.read_csv(
-        io.StringIO("".join(sample_lines)),
-        sep=r"\s+",
-        header=None,
-        usecols=[0, 1, 2, 4, 5],
-        names=["time", "x_L", "y_L", "x_R", "y_R"],
-        na_values=".",
-        engine="c",
+    best_fixations = []
+    for block, trial, dot_onset, stim_onset in fixation_dot_windows(
+        triggers
+    ).itertuples(index=False):
+        # fixations that overlap the window [dot_onset, stim_onset)
+        in_window = fixations[
+            (fixations["end_time"] > dot_onset) & (fixations["onset"] < stim_onset)
+        ].copy()
+
+        # overlap (s) = part of the fixation that lies inside the window
+        in_window["overlap"] = in_window["end_time"].clip(upper=stim_onset) - in_window[
+            "onset"
+        ].clip(lower=dot_onset)
+
+        # per eye: keep the fixation with the largest overlap
+        best = in_window.sort_values("overlap").groupby("eye").tail(1)
+        if not best.empty:
+            best_fixations.append(
+                best.assign(
+                    block=block, trial=trial, dot_onset=dot_onset, stim_onset=stim_onset
+                )
+            )
+
+    if not best_fixations:
+        return pd.DataFrame()
+    acc = pd.concat(best_fixations, ignore_index=True)
+
+    # same column names as the gaze-contingency method (used by the plots and the summary)
+    acc = acc.rename(columns={"fix_avg_x": "gaze_x", "fix_avg_y": "gaze_y"})
+    acc["accuracy"] = px_angular_distance_deg(
+        acc["gaze_x"], acc["gaze_y"], target_x, target_y
     )
-    fixations = pd.read_csv(
-        io.StringIO("".join(efix_lines)),
-        sep=r"\s+",
-        header=None,
-        usecols=[1, 2, 3, 4, 5, 6],
-        names=["eye", "start", "end", "duration", "fix_avg_x", "fix_avg_y"],
-    )
 
-    logger.info(
-        f"Read {len(samples)} samples and {len(fixations)} fixations from '{asc_path}'"
-    )
-    return samples, fixations
+    cols = [
+        "block",
+        "trial",
+        "dot_onset",
+        "stim_onset",
+        "eye",
+        "gaze_x",
+        "gaze_y",
+        "accuracy",
+        "onset",
+        "duration",
+        "overlap",
+    ]
+    return acc[cols].sort_values(["block", "trial", "eye"]).reset_index(drop=True)
 
 
-def compute_precision(samples: pd.DataFrame, fixations: pd.DataFrame) -> pd.DataFrame:
+# =============================================================================
+# Accuracy: method selection (config.ACCURACY_METHOD)
+# =============================================================================
+# One entry per method: function, eyes it gives (used for the plots) and a short
+# description for the report. To add a method: write its function above, add it here.
+TOLERANCE_DEG = float(
+    px_angular_distance_deg(CX, CY, CX + GAZE_TOLERANCE_PX, CY)
+)  # gaze criterion in degrees
+
+ACCURACY_METHODS = {
+    "gaze_contingency": {
+        "function": fixation_cross_accuracy_gaze_contingency,
+        "eyes": ["left"],  # TODO: right eye (see the function)
+        "description": (
+            "Mean of the left-eye samples that passed the gaze test of the experiment "
+            f"(within {GAZE_TOLERANCE_PX} px ≈ {TOLERANCE_DEG:.2f}° of the centre "
+            f"for > {GAZE_HOLD_MS} ms), between the last fixation dot and the "
+            "stimulus onset. Left eye only, as in the experiment."
+        ),
+    },
+    "largest_overlap": {
+        "function": fixation_cross_accuracy_largest_overlap,
+        "eyes": ["left", "right"],
+        "description": (
+            "Mean position of the fixation (per eye) that overlaps most with the time "
+            "between the last fixation dot and the stimulus onset. Both eyes; not "
+            "checked against the gaze criterion."
+        ),
+    },
+}
+
+
+def compute_accuracy(events: pd.DataFrame, method: str) -> pd.DataFrame:
     """
-    Precision per fixation and eye, from the samples within each fixation (start <= time <= end):
-        - SD:      sqrt(mean(d(sample_i, fixation average)^2))
-        - RMS-S2S: sqrt(mean(d(sample_i, sample_i-1)^2)); pairs with a missing sample are dropped
-                   (no bridging over missing samples)
-    Distances are angular distances in degrees. The fixation average is EyeLink's fix_avg_x/y
-    (differs from the sample mean by ~0.06 px median, checked on sub-007).
+    Accuracy at the fixation dot with the chosen method (config.ACCURACY_METHOD).
+
+    Args:
+        events (pd.DataFrame): output of `preprocess` (samples, fixations and triggers).
+        method (str): key of ACCURACY_METHODS, e.g. "gaze_contingency".
 
     Returns:
-        pd.DataFrame: fixations with additional columns sd_deg, rms_s2s_deg
+        pd.DataFrame: one row per trial and eye (block, trial, dot_onset, stim_onset, eye, gaze_x, gaze_y, accuracy)
     """
-    samples = samples.sort_values("time").reset_index(drop=True)
-    time = samples["time"].to_numpy()
+    if method not in ACCURACY_METHODS:
+        raise ValueError(
+            f"ACCURACY_METHOD must be one of: {list(ACCURACY_METHODS)}; got '{method}' instead."
+        )
+    return ACCURACY_METHODS[method]["function"](events)
+
+
+# =============================================================================
+# Precision
+# =============================================================================
+def compute_precision(events: pd.DataFrame) -> pd.DataFrame:
+    """
+    Precision per fixation and eye, from the samples within each fixation (onset <= time <= end_time):
+        - SD: sqrt(mean(d(sample_i, fixation average)^2))
+        - RMS-S2S: sqrt(mean(d(sample_i, sample_i-1)^2))
+
+    Args:
+        events (pd.DataFrame): output of `preprocess` (samples, fixations and triggers).
+
+    Returns:
+        pd.DataFrame: fixations (incl. block, trial) with additional columns sd_deg, rms_s2s_deg
+    """
+    samples = events[events["trial_type"] == "sample"]  # already sorted by time
+    fixations = events[events["trial_type"] == "fixation"]
+    time = samples["onset"].to_numpy()
     gaze = {
-        eye: (samples[f"x_{eye}"].to_numpy(), samples[f"y_{eye}"].to_numpy())
-        for eye in ["L", "R"]
+        "L": (samples["xpos_left"].to_numpy(), samples["ypos_left"].to_numpy()),
+        "R": (samples["xpos_right"].to_numpy(), samples["ypos_right"].to_numpy()),
     }
 
     sd, rms = [], []
     for fix in fixations.itertuples(index=False):
-        # samples within the fixation window (start <= time <= end)
-        start_idx = np.searchsorted(time, fix.start, side="left")
-        end_idx = np.searchsorted(time, fix.end, side="right")
+        # samples within the fixation window (onset <= time <= end_time)
+        start_idx = np.searchsorted(time, fix.onset, side="left")
+        end_idx = np.searchsorted(time, fix.end_time, side="right")
         x, y = gaze[fix.eye][0][start_idx:end_idx], gaze[fix.eye][1][start_idx:end_idx]
 
         # SD: distance to the fixation avg
@@ -456,10 +515,46 @@ def compute_precision(samples: pd.DataFrame, fixations: pd.DataFrame) -> pd.Data
             np.sqrt(np.nanmean(d_s2s**2)) if np.any(~np.isnan(d_s2s)) else np.nan
         )
 
-    out = fixations.copy()
+    out = fixations.drop(
+        columns=[*GAZE_CHANNELS, "description"]
+    )  # sample columns are empty for fixations
     out["sd_deg"] = sd
     out["rms_s2s_deg"] = rms
     return out
+
+
+# =============================================================================
+# Summary
+# =============================================================================
+def summarize_quality(acc: pd.DataFrame, prec: pd.DataFrame) -> pd.DataFrame:
+    """
+    Descriptive statistics per eye and measure (count, mean, std, min, 25%, 50%, 75%, max).
+
+    Args:
+        acc (pd.DataFrame): output of `compute_accuracy`
+        prec (pd.DataFrame): output of `compute_precision`
+
+    Returns:
+        pd.DataFrame: one row per eye and measure; columns = [eye, measure, count, mean, std, min, 25%, 50%, 75%, max]
+    """
+    summaries = []
+    if not acc.empty:
+        summaries.append(acc.groupby("eye")[["accuracy"]].describe())
+    if not prec.empty:
+        summaries.append(prec.groupby("eye")[["sd_deg", "rms_s2s_deg"]].describe())
+    if not summaries:
+        return pd.DataFrame()
+
+    # describe() gives one row per eye and two-level columns (measure, statistic);
+    # stack the measures into rows -> one row per eye and measure (TSV-friendly).
+    # Rows without values (e.g. accuracy of the right eye with "gaze_contingency") are dropped.
+    summary = (
+        pd.concat(summaries, axis=1)
+        .stack(level=0, future_stack=True)
+        .rename_axis(["eye", "measure"])
+        .reset_index()
+    )
+    return summary.dropna(subset=["count"]).reset_index(drop=True)
 
 
 # =============================================================================
@@ -476,6 +571,23 @@ def _save(fig, out_path, file_name, title):
         logger.warning(f"{title} plot not saved — pass `out_path` to save.")
 
 
+def _select_eyes(df: pd.DataFrame, by_eye: str) -> pd.DataFrame:
+    """Rows of the chosen eye. Quality data only has 'L' and 'R', so 'all', 'both'
+    and 'binocular' keep both eyes."""
+    if by_eye in ("all", "both", "binocular"):
+        return df
+    return df[df["eye"] == EYE_MAPPING[by_eye]]
+
+
+def _eyes_in_title(df: pd.DataFrame) -> str:
+    """Title suffix naming the eyes that are actually in the plotted data, e.g. 'left eye' or 'left and right eyes'."""
+    eyes = sorted(df["eye"].dropna().unique())
+    names = {"L": "left", "R": "right", "binocular": "binocular"}
+    return " and ".join(names.get(e, str(e)) for e in eyes) + (
+        " eye" if len(eyes) == 1 else " eyes"
+    )
+
+
 def plot_fixation_dot_accuracy(
     acc_df: pd.DataFrame,
     out_path: str = None,
@@ -489,7 +601,7 @@ def plot_fixation_dot_accuracy(
     Histogram of fixation-dot accuracy (deg), with the median per eye.
 
     Args:
-        acc_df (pd.DataFrame): output of `fixation_cross_accuracy` (columns 'eye', 'accuracy').
+        acc_df (pd.DataFrame): output of `compute_accuracy` (columns 'eye', 'accuracy').
         out_path (str): Directory to save the figure (created if missing). Pass None to skip saving (default).
         out_file_format (str): File extension for saving, e.g. 'svg', 'pdf'. Defaults to 'svg'.
         by_eye (str): One of: 'all', 'left', 'right', 'binocular' or 'both'. Defaults to 'all'.
@@ -505,8 +617,7 @@ def plot_fixation_dot_accuracy(
 
     # optionally filter by eye
     acc = acc_df.dropna(subset=["accuracy"])
-    if by_eye != "all":
-        acc = acc[acc["eye"] == EYE_MAPPING[by_eye]]
+    acc = _select_eyes(acc, by_eye)
     if acc.empty:
         raise ValueError(
             "No accuracy values to plot. Check inputs or the `by_eye` selection."
@@ -542,7 +653,7 @@ def plot_fixation_dot_accuracy(
     # Labels & title
     ax.set_xlabel("Distance to fixation dot (deg)")
     ax.set_ylabel("Number of trials")
-    ax.set_title(f"{title} — {GAZE_MAPPING[by_eye]}")
+    ax.set_title(f"{title} — {_eyes_in_title(acc)}")
     ax.legend(frameon=False)
     fig.tight_layout()
 
@@ -566,11 +677,11 @@ def plot_fixation_dot_positions(
     tolerance_px: float | None = GAZE_TOLERANCE_PX,
 ):
     """
-    Scatter plot of the mean gaze positions during the gaze test (gaze_x, gaze_y) relative to the fixation dot.
+    Scatter plot of the gaze positions used for the accuracy (gaze_x, gaze_y) relative to the fixation dot.
     Axes in px, y inverted so that the plot looks like the screen.
 
     Args:
-        acc_df (pd.DataFrame): output of `fixation_cross_accuracy` (columns 'eye', 'gaze_x', 'gaze_y').
+        acc_df (pd.DataFrame): output of `compute_accuracy` (columns 'eye', 'gaze_x', 'gaze_y').
         out_path (str): Directory to save the figure (created if missing). Pass None to skip saving (default).
         out_file_format (str): File extension for saving, e.g. 'svg', 'pdf'. Defaults to 'svg'.
         by_eye (str): One of: 'all', 'left', 'right', 'binocular' or 'both'. Defaults to 'all'.
@@ -585,8 +696,7 @@ def plot_fixation_dot_positions(
 
     # optionally filter by eye
     pos = acc_df.dropna(subset=["gaze_x", "gaze_y"])
-    if by_eye != "all":
-        pos = pos[pos["eye"] == EYE_MAPPING[by_eye]]
+    pos = _select_eyes(pos, by_eye)
     if pos.empty:
         raise ValueError(
             "No fixation positions to plot. Check inputs or the `by_eye` selection."
@@ -639,7 +749,7 @@ def plot_fixation_dot_positions(
     # Labels & title
     ax.set_xlabel("x relative to fixation dot (px)")
     ax.set_ylabel("y relative to fixation dot (px, + = down)")
-    ax.set_title(f"{title} — {GAZE_MAPPING[by_eye]}")
+    ax.set_title(f"{title} — {_eyes_in_title(pos)}")
     ax.legend(frameon=False, loc="upper right")
     fig.tight_layout()
 
@@ -684,8 +794,7 @@ def plot_precision_violin(
 
     # optionally filter by eye
     prec = prec_df.copy()
-    if by_eye != "all":
-        prec = prec[prec["eye"] == EYE_MAPPING[by_eye]]
+    prec = _select_eyes(prec, by_eye)
     if prec.empty:
         raise ValueError(
             "No precision values to plot. Check inputs or the `by_eye` selection."
@@ -693,7 +802,7 @@ def plot_precision_violin(
 
     eyes = sorted(prec["eye"].dropna().unique())
 
-    # one panel per measure
+    # one pannel per measure
     fig, axs = plt.subplots(
         1, len(measures), figsize=(4 * len(measures), 4.5), squeeze=False
     )
@@ -744,10 +853,10 @@ def plot_precision_violin(
         )
 
     # Labels & title
-    fig.suptitle(f"{title} — {GAZE_MAPPING[by_eye]}")
+    fig.suptitle(f"{title} — {_eyes_in_title(prec)}")
     fig.tight_layout()
 
-    # Save & show
+    # save nad show
     _save(
         fig,
         out_path,
@@ -792,8 +901,7 @@ def plot_precision_spatial(
 
     # optionally filter by eye; keep only fixations on the screen
     prec = prec_df.dropna(subset=["fix_avg_x", "fix_avg_y", measure])
-    if by_eye != "all":
-        prec = prec[prec["eye"] == EYE_MAPPING[by_eye]]
+    prec = _select_eyes(prec, by_eye)
     prec = prec[
         prec["fix_avg_x"].between(0, SCREEN_RES[0])
         & prec["fix_avg_y"].between(0, SCREEN_RES[1])
@@ -871,7 +979,7 @@ def plot_precision_spatial(
         ax.set_xlabel("x (px)")
         ax.set_ylabel("y (px)")
 
-    # Labels & title
+    # labels & title
     fig.colorbar(
         im,
         ax=axs[0].tolist(),
@@ -879,7 +987,7 @@ def plot_precision_spatial(
         shrink=0.85,
     )
     fig.suptitle(
-        f"{title} — {GAZE_MAPPING[by_eye]}\n(cells of {cell_px} px with ≥ {min_fixations} fixations)"
+        f"{title} — {_eyes_in_title(prec)}\n(cells of {cell_px} px with ≥ {min_fixations} fixations)"
     )
 
     # Save & show
@@ -891,156 +999,3 @@ def plot_precision_spatial(
     )
     plt.show()
     return fig
-
-
-# =============================================================================
-# Per-subject run
-# =============================================================================
-def run_subject(
-    subject_id: str, steps: str, fif_dir: Path, asc_dir: Path, out_root: Path
-) -> pd.DataFrame | None:
-    """
-    Compute the quality measures for one subject, save TSVs and plots.
-
-    Returns: summary DataFrame (one row per eye and measure, with column 'subject') or None if nothing could be computed.
-    """
-    paths = subject_paths(subject_id, fif_dir, asc_dir, out_root)
-    summaries = []
-
-    # --- Accuracy -----------------------------------------------------------
-    if steps in ("accuracy", "all"):
-        if paths["fif"] is None:
-            logger.warning(
-                f"Accuracy skipped — no 'sub-{subject_id}*proc-clean_raw.fif' found in '{fif_dir}'"
-            )
-        else:
-            samples, triggers = load_preprocess_fif_samples(paths["fif"])
-            acc = fixation_cross_accuracy(samples, triggers)
-            os.makedirs(paths["out_dir"], exist_ok=True)
-            acc.to_csv(paths["accuracy_tsv"], sep="\t", index=False)
-            logger.info(f"Accuracy: {len(acc)} rows saved to '{paths['accuracy_tsv']}'")
-            summaries.append(acc.groupby("eye")[["accuracy"]].describe())
-
-            plot_fixation_dot_accuracy(
-                acc, out_path=paths["plots_dir"], out_file_format=config.OUT_FILE_FORMAT
-            )
-            plot_fixation_dot_positions(
-                acc, out_path=paths["plots_dir"], out_file_format=config.OUT_FILE_FORMAT
-            )
-            plt.close("all")
-
-    # --- Precision ----------------------------------------------------------
-    if steps in ("precision", "all"):
-        if paths["asc"] is None:
-            logger.warning(
-                f"Precision skipped — no 'sub-{subject_id}*.asc' found in '{asc_dir}'"
-            )
-        else:
-            samples, fixations = read_asc_samples_and_fixations(paths["asc"])
-            prec = compute_precision(samples, fixations)
-            os.makedirs(paths["out_dir"], exist_ok=True)
-            prec.to_csv(paths["precision_tsv"], sep="\t", index=False)
-            logger.info(
-                f"Precision: {len(prec)} rows saved to '{paths['precision_tsv']}'"
-            )
-            summaries.append(prec.groupby("eye")[["sd_deg", "rms_s2s_deg"]].describe())
-
-            plot_precision_violin(
-                prec,
-                out_path=paths["plots_dir"],
-                out_file_format=config.OUT_FILE_FORMAT,
-            )
-            plot_precision_spatial(
-                prec,
-                out_path=paths["plots_dir"],
-                out_file_format=config.OUT_FILE_FORMAT,
-            )
-            plt.close("all")
-
-    if not summaries:
-        return None
-
-    # describe() gives one row per eye and two-level columns (measure, statistic);
-    # stack the measures into rows -> one row per eye and measure (TSV-friendly)
-    summary = (
-        pd.concat(summaries, axis=1)
-        .stack(level=0, future_stack=True)
-        .rename_axis(["eye", "measure"])
-        .reset_index()
-    )
-    summary.to_csv(paths["quality_tsv"], sep="\t", index=False)
-    logger.info(f"Summary saved to '{paths['quality_tsv']}'")
-    return summary.assign(subject=subject_id)
-
-
-def main():
-    args = parse_args()
-
-    logging.basicConfig(
-        level=getattr(logging, args.log_level),
-        format="%(levelname)-8s  %(name)s — %(message)s",
-        datefmt="%H:%M:%S",
-    )
-
-    # Suppress interactive display unless --show_plots is passed.
-    # 'Agg' renders to files only and never loads a GUI toolkit (Qt/Tk).
-    if not args.show_plots:
-        plt.switch_backend("Agg")
-        plt.show = lambda: None
-
-    out_root = args.out_dir
-
-    # Overview
-    print(f"\n{'=' * 69}")
-    print(f"Quality Analysis steps  : {args.steps}")
-    print(f"Subjects                : {args.subjects}")
-    print(f"FIF input               : {args.fif_dir}")
-    print(f"ASC input               : {args.asc_dir}")
-    print(f"Output             : {out_root}")
-    print(f"{'=' * 69}")
-
-    if args.subjects == ["all"]:
-        # all subject IDs that have a fif file or an .asc file in the input folders
-        names = [p.name for p in Path(args.fif_dir).rglob("sub-*proc-clean_raw.fif")]
-        names += [p.name for p in Path(args.asc_dir).rglob("sub-*.asc")]
-        subjects = sorted(
-            {m.group(1) for x in names if (m := re.search(r"sub-(\d+)", x))}
-        )
-    else:
-        subjects = args.subjects
-
-    all_summaries, n_fail = [], 0
-    for subject_id in subjects:
-        print(f"\n── sub-{subject_id} {'─' * (52 - len(subject_id))}")
-        try:
-            summary = run_subject(
-                subject_id, args.steps, args.fif_dir, args.asc_dir, out_root
-            )
-        except Exception:
-            logger.exception(f"sub-{subject_id} failed")
-            summary = None
-        if summary is None:
-            n_fail += 1
-        else:
-            all_summaries.append(summary)
-
-    # one file for all subjects
-    if all_summaries:
-        out_file = Path(out_root) / "quality_summary.tsv"
-        os.makedirs(out_file.parent, exist_ok=True)
-        combined = pd.concat(all_summaries, ignore_index=True)
-        combined = combined[
-            ["subject"] + [c for c in combined.columns if c != "subject"]
-        ]
-        combined.to_csv(out_file, sep="\t", index=False)
-        logger.info(f"Summary of all subjects saved to '{out_file}'")
-
-    print(f"\n{'=' * 64}")
-    print(
-        f"Done: {len(all_summaries)} subject(s) successfully processed, {n_fail} subject(s)failed."
-    )
-    print(f"{'=' * 64}\n")
-
-
-if __name__ == "__main__":
-    main()
