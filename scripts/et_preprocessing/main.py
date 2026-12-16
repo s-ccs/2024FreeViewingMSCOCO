@@ -66,7 +66,7 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         "--steps",
-        choices=["quality", "preprocessing", "visualisation", "all"],
+        choices=["preprocessing", "visualisation", "all"],
         default="all",
         help=(
             "Which pipeline steps to run. "
@@ -132,7 +132,6 @@ def subject_paths(subject_id: str) -> dict:
                         ├── sub-XXX_ses-001_task-freeviewing_run-1_{OUTPUT_SUFFIX}.tsv
                         └── PLOTS_SUBDIR/
             └── QUALITY_SUBDIR/
-                ├── quality_summary.tsv
                 └── sub-XXX/ses-001/OUTPUT_SUBDIR/
                         ├── sub-XXX_ses-001_task-freeviewing_run-1_accuracy.tsv / _precision.tsv / _quality.tsv
                         └── PLOTS_SUBDIR/
@@ -205,7 +204,9 @@ def subject_paths(subject_id: str) -> dict:
     }
 
 
-def run_quality(subject_id: str) -> dict | None:
+def run_quality(
+    subject_id: str, processed_fixations: pd.DataFrame | None = None
+) -> dict | None:
     """
     1. Load the recording with gaze samples + annotations (proc-clean_raw.fif, see QUALITY_INPUT_* in config.py)
     2. Accuracy at the fixation dot (method: config.ACCURACY_METHOD)
@@ -214,6 +215,7 @@ def run_quality(subject_id: str) -> dict | None:
 
     Args:
         subject_id (str): subject ID (zero-padded)
+        processed_fixations (pd.DataFrame | None): preprocessed fixations
 
     Returns:
         dict | None: results for the report (accuracy, precision, summary, source file, sampling frequency,
@@ -229,17 +231,24 @@ def run_quality(subject_id: str) -> dict | None:
     raw = load_data(paths["quality_in"])
     sfreq = raw.info["sfreq"]
     events = preprocess(raw)
+    samples = events[events["trial_type"] == "sample"]
+    if processed_fixations is not None:
+        fixations = processed_fixations
+    else:
+        fixations = events[events["trial_type"] == "fixation"]
 
     # 2. Accuracy
     logger.info(
         f"Computing accuracy at the fixation dot (method: {config.ACCURACY_METHOD})..."
     )
-    acc = compute_accuracy(events, config.ACCURACY_METHOD)
+    acc = compute_accuracy(
+        events, processed_fixations=fixations, method=config.ACCURACY_METHOD
+    )
     n_trials = len(fixation_dot_windows(events[events["trial_type"] == "trigger"]))
 
     # 3. Precision (from the same file; RMS-S2S depends on its sampling frequency)
     logger.info(f"Computing precision (SD, RMS-S2S) at {sfreq:g} Hz...")
-    prec = compute_precision(events)
+    prec = compute_precision(samples, fixations=fixations)
     summary = summarize_quality(acc, prec)
 
     # 4. Save
@@ -298,9 +307,7 @@ def run_quality(subject_id: str) -> dict | None:
     }
 
 
-def run_preprocessing(
-    subject_id: str, overwrite: bool, quality: dict | None = None
-) -> bool:
+def run_preprocessing(subject_id: str, overwrite: bool) -> bool:
     """
     1. Load events: sub-XXX_ses-001_task-freeviewing_et_events.tsv
     2. Annotate blink saccades
@@ -313,10 +320,9 @@ def run_preprocessing(
     Args:
         subject_id (str): subject ID (zero-padded)
         overwrite (bool): if False -> skips subs when merged.tsv exists
-        quality (dict, optional): output of `run_quality`, shown in the report. Defaults to None (no quality section).
 
     Returns:
-        bool: preprocessing ran through
+        bool: True if preprocessing ran through successfully, False otherwise
     """
     paths = subject_paths(subject_id)
 
@@ -325,9 +331,7 @@ def run_preprocessing(
             f"Skipping preprocessing for {subject_id} — merged file already exists: "
             f"{paths['out_tsv']}. Use --overwrite to reprocess."
         )
-        if (
-            quality is not None and config.REPORT
-        ):  # If quality was computed but the report is skipped, the report lacks it -> warn.
+        if config.REPORT:
             logger.warning(
                 "The report is not regenerated, so the quality measures are not added to it. "
                 "Use --overwrite to regenerate the report."
@@ -430,12 +434,35 @@ def run_preprocessing(
             f"Dropped {len(idx_drop_fix)}/{n_fix_before} fixations (sum for both eyes) with a duration below {config.T_MIN_FIX:.0f} ms."
         )
 
-    # 5. Save
+    # 5. quality measures on the merged events (precision, SD, RMS-S2S)
+    quality = run_quality(
+        subject_id,
+        processed_fixations=events_merged[events_merged["trial_type"] == "fixation"],
+    )
+    if quality is not None:
+        prec = quality["precision"]
+        acc = quality["accuracy"]
+        assert events_merged.index.is_unique, "join over index needs a unique index"
+        events_merged = events_merged.join(prec[["sd_deg", "rms_s2s_deg"]])
+        if (
+            config.ACCURACY_METHOD == "largest_overlap"
+        ):  # gaze_contingency selects no fixation
+            acc = acc[["onset", "eye", "accuracy"]].assign(trial_type="fixation")
+            events_merged = events_merged.merge(
+                acc, on=["onset", "eye", "trial_type"], how="left"
+            )
+        else:
+            logger.warning(
+                f"Accuracy method {config.ACCURACY_METHOD} does not assign accuracy to fixation events. "
+                "Use ACCURACY_METHOD = 'largest_overlap' to assign accuracy to fixation events."
+            )
+
+    # 6. Save
     os.makedirs(paths["out_dir"], exist_ok=True)
     events_merged.to_csv(paths["out_tsv"], sep="\t", index=False)
     logger.info(f"Saved merged TSV: {paths['out_tsv']}")
 
-    # 6a. pre/post-merge eye trace comparison
+    # 7a. pre/post-merge eye trace comparison
     os.makedirs(paths["plots_dir"], exist_ok=True)
     logger.info("Plotting eye trace comparison...")
     plot_eye_trace_pre_post_processing(
@@ -448,7 +475,7 @@ def run_preprocessing(
         top_n=3,
     )
 
-    # 6b. before/after summary comparison (needs both raw + merged data)
+    # 7b. before/after summary comparison (needs both raw + merged data)
     logger.info("Plotting before/after summary comparison...")
     fig = plot_summary_comparison(
         events_before=events_raw,
@@ -464,7 +491,7 @@ def run_preprocessing(
     )
     plt.close(fig)
 
-    # 7. Report generation
+    # 8. Report generation
     if config.REPORT:
         logger.info("Generating Subject Report...")
         generate_report(
@@ -652,7 +679,6 @@ def main():
 
     n_ok = 0
     n_fail = 0
-    quality_summaries = []  # one summary DataFrame per subject -> quality_summary.tsv
 
     if args.subjects == ["all"]:
         subjects = os.listdir(
@@ -665,21 +691,12 @@ def main():
     for subject_id in subjects:
         print(f"\n── sub-{subject_id} {'─' * (52 - len(subject_id))}")
         ok = True
-        quality = None
-
-        if args.steps in ("quality", "all"):
-            logger.info("Running Quality Measures...")
-            quality = run_quality(subject_id)
-            ok = ok and quality is not None
-            if quality is not None:
-                quality_summaries.append(quality["summary"].assign(subject=subject_id))
 
         if args.steps in ("preprocessing", "all"):
             logger.info(f"Running Preprocessing...")
             success = run_preprocessing(
                 subject_id,
                 overwrite=args.overwrite,
-                quality=quality,
             )
             ok = ok and success
 
@@ -692,23 +709,6 @@ def main():
             n_ok += 1
         else:
             n_fail += 1
-
-    # Quality summary of all processed subjects (one row per subject, eye and measure)
-    if quality_summaries:
-        out_file = (
-            Path(config.DATA_ROOT)
-            / "derivatives"
-            / config.OUTPUT_DERIVATIVE
-            / config.QUALITY_SUBDIR
-            / "quality_summary.tsv"
-        )
-        combined = pd.concat(quality_summaries, ignore_index=True)
-        combined = combined[
-            ["subject"] + [c for c in combined.columns if c != "subject"]
-        ]
-        os.makedirs(out_file.parent, exist_ok=True)
-        combined.to_csv(out_file, sep="\t", index=False)
-        logger.info(f"Quality summary of all processed subjects saved: {out_file}")
 
     # Where to find the reports (last log lines)
     if config.REPORT and args.steps in ("preprocessing", "all"):

@@ -18,12 +18,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .config import (
-    A_MIN,
-    BLINK_WINDOW_MS,
-    SESSION,
-    TASK,
-)
+from .config import A_MIN
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +26,8 @@ logger = logging.getLogger(__name__)
 # Load Input file(s)
 # =============================================================================
 def load_subject_tsv(
-    filepath: Path, subject_id: str,
+    filepath: Path,
+    subject_id: str,
 ) -> pd.DataFrame:
     """
     Args:
@@ -41,8 +37,8 @@ def load_subject_tsv(
     Returns:
         pd.DataFrame: Events DataFrame
     """
-    #filename = f"sub-{subject_id}_{SESSION}_task-{TASK}_et_events.tsv"
-    #filepath = os.path.join(folder_path, filename)
+    # filename = f"sub-{subject_id}_{SESSION}_task-{TASK}_et_events.tsv"
+    # filepath = os.path.join(folder_path, filename)
 
     logger.info(f"Loading events TSV: {filepath}")
 
@@ -50,16 +46,21 @@ def load_subject_tsv(
         raise FileNotFoundError(f"File not found: {filepath}")
 
     df = pd.read_csv(filepath, sep="\t")
-    logger.debug(
-        f"Loaded {len(df)} events."
-    )
+    logger.debug(f"Loaded {len(df)} events.")
 
     return df
 
 
 # Preprocessing: Merge fixation candidates
 # =============================================================================
-def merge_fixation_candidates(events, a_min=A_MIN, binocularity_criterion = True, binocular_matching_tolerance = 20, temporal_merge_threshold = None, spatial_merge_threshold = None):
+def merge_fixation_candidates(
+    events,
+    a_min=A_MIN,
+    binocularity_criterion=True,
+    binocular_matching_tolerance=20,
+    temporal_merge_threshold=None,
+    spatial_merge_threshold=None,
+):
     """
     Adapted version of stage 1 of the selection procedure of Hooge et al. (2022) (using only an amplitude criterion).
     Drops saccades that are smaller than `a_min`, then merges the fixations left adjacent (if they
@@ -76,7 +77,7 @@ def merge_fixation_candidates(events, a_min=A_MIN, binocularity_criterion = True
         binocular_matching_tolerance (float, default: 20): Only used if binocularity_criterion for saccade selection is used.
             Maximum permitted difference, in milliseconds, for both onset and end times of matching binocular events. Must be non-negative.
         temporal_merge_threshold (float): Only fixations with a time gap smaller than `temporal_merge_threshold` are merged, in MILLISECONDS.
-        spatial_merge_threshold (float): Only fixations with a Euclidean distance (in pixels) smaller than `spatial_merge_threshold` are merged. 
+        spatial_merge_threshold (float): Only fixations with a Euclidean distance (in pixels) smaller than `spatial_merge_threshold` are merged.
 
     Returns:
         pd.DataFrame: events after the drop and merge, sorted by onset.
@@ -96,10 +97,12 @@ def merge_fixation_candidates(events, a_min=A_MIN, binocularity_criterion = True
 
     # Check whether temporal and spatial merging thresholds were provided
     if temporal_merge_threshold is None or spatial_merge_threshold is None:
-        raise ValueError("Both temporal_merge_threshold (ms) and spatial_merge_threshold (px) must be provided.")
-    
-    # Convert from milliseconds to seconds 
-    temporal_merge_threshold /= 1000.0  
+        raise ValueError(
+            "Both temporal_merge_threshold (ms) and spatial_merge_threshold (px) must be provided."
+        )
+
+    # Convert from milliseconds to seconds
+    temporal_merge_threshold /= 1000.0
 
     # Sort by eye and onset to prevent cross-eye merging
     events = events.sort_values(["eye", "onset"]).reset_index(drop=True)
@@ -107,9 +110,15 @@ def merge_fixation_candidates(events, a_min=A_MIN, binocularity_criterion = True
     # Annotate binocular matching events
     if binocularity_criterion:
         if not "has_match" in events.columns:
-            logger.info(f"Annotate events whether they have a matching event in the opposite eye (with an absolute onset/offset time diff tolerance of {binocular_matching_tolerance} ms).")
-            events = annotate_matching_binocular_events(events, tolerance_ms = binocular_matching_tolerance, select_candidate=True, reset_non_reciprocal_matches=True)
-             
+            logger.info(
+                f"Annotate events whether they have a matching event in the opposite eye (with an absolute onset/offset time diff tolerance of {binocular_matching_tolerance} ms)."
+            )
+            events = annotate_matching_binocular_events(
+                events,
+                tolerance_ms=binocular_matching_tolerance,
+                select_candidate=True,
+                reset_non_reciprocal_matches=True,
+            )
 
     n_before = (events["trial_type"] == "saccade").sum()
 
@@ -118,7 +127,10 @@ def merge_fixation_candidates(events, a_min=A_MIN, binocularity_criterion = True
         events = events[
             ~(
                 (events["trial_type"] == "saccade")
-                & ((events["sacc_visual_angle"] < a_min) | (events["has_match"] == False))
+                & (
+                    (events["sacc_visual_angle"] < a_min)
+                    | (events["has_match"] == False)
+                )
             )
         ].reset_index(drop=True)
 
@@ -133,21 +145,25 @@ def merge_fixation_candidates(events, a_min=A_MIN, binocularity_criterion = True
     n_dropped = n_before - (events["trial_type"] == "saccade").sum()
 
     if n_before != 0:
-        percentage_dropped = (n_dropped/n_before)*100
+        percentage_dropped = (n_dropped / n_before) * 100
     else:
         percentage_dropped = 0
-    
+
     logger.info(
         f"Dropped {n_dropped} saccades ({percentage_dropped}%) (amplitude < {a_min}° or not binocular (if using binocularity criterion))"
     )
 
     if n_dropped == n_before:
-        logger.warning("All saccades have been excluded. Please check the input df and the chosen exclusion criteria parameters.")
+        logger.warning(
+            "All saccades have been excluded. Please check the input df and the chosen exclusion criteria parameters."
+        )
 
     if events.empty:
-        logger.warning("The events df is empty after the saccade exclusion process. No fixations can be merged. The empty df will be returned.")
+        logger.warning(
+            "The events df is empty after the saccade exclusion process. No fixations can be merged. The empty df will be returned."
+        )
         return events
-    
+
     rows_to_keep = []
     i = 0
 
@@ -157,11 +173,18 @@ def merge_fixation_candidates(events, a_min=A_MIN, binocularity_criterion = True
 
         if (
             i < len(events) - 1
-            and events.iloc[i]["trial_type"] == "fixation" # if the current row is a fixation
-            and events.iloc[i + 1]["trial_type"] == "fixation" # if the next row is also a fixation
-            and events.iloc[i]["eye"] == events.iloc[i + 1]["eye"] # if the current row and the next row are from the same eye
-            and events.iloc[i+1]["onset"]-events.iloc[i]["end_time"] < temporal_merge_threshold # if the gap between the current row and the next row is less than the merge threshold (temporal & spatial)
-            and euclidean_distance(events.iloc[i+1], events.iloc[i]) < spatial_merge_threshold
+            and events.iloc[i]["trial_type"]
+            == "fixation"  # if the current row is a fixation
+            and events.iloc[i + 1]["trial_type"]
+            == "fixation"  # if the next row is also a fixation
+            and events.iloc[i]["eye"]
+            == events.iloc[i + 1][
+                "eye"
+            ]  # if the current row and the next row are from the same eye
+            and events.iloc[i + 1]["onset"] - events.iloc[i]["end_time"]
+            < temporal_merge_threshold  # if the gap between the current row and the next row is less than the merge threshold (temporal & spatial)
+            and euclidean_distance(events.iloc[i + 1], events.iloc[i])
+            < spatial_merge_threshold
         ):
             j = i + 1
             duration_sum = current_row["duration"]
@@ -169,8 +192,10 @@ def merge_fixation_candidates(events, a_min=A_MIN, binocularity_criterion = True
                 j < len(events)
                 and events.iloc[j]["trial_type"] == "fixation"
                 and events.iloc[j]["eye"] == current_row["eye"]
-                and events.iloc[j]["onset"]-events.iloc[j-1]["end_time"] < temporal_merge_threshold # if the gap between the current row and the next row is less than the merge threshold
-                and euclidean_distance(events.iloc[j], events.iloc[i]) < spatial_merge_threshold # check if the distance between the current fixation and the first fixation in the cluster is below threshold
+                and events.iloc[j]["onset"] - events.iloc[j - 1]["end_time"]
+                < temporal_merge_threshold  # if the gap between the current row and the next row is less than the merge threshold
+                and euclidean_distance(events.iloc[j], events.iloc[i])
+                < spatial_merge_threshold  # check if the distance between the current fixation and the first fixation in the cluster is below threshold
             ):
                 next_row = events.iloc[j]
                 # full span from the first onset to the last end_time and therefore includes the removed saccades
@@ -193,8 +218,10 @@ def merge_fixation_candidates(events, a_min=A_MIN, binocularity_criterion = True
     merged_events = pd.DataFrame(rows_to_keep)
 
     if binocularity_criterion:
-        merged_events = merged_events.drop(columns=["has_match", "matching_event", "matching_score"]) # Drop columns related to binocularity criterion
-      
+        merged_events = merged_events.drop(
+            columns=["has_match", "matching_event", "matching_score"]
+        )  # Drop columns related to binocularity criterion
+
     merged_events = merged_events.sort_values(["onset", "eye"]).reset_index(drop=True)
 
     return merged_events
@@ -216,8 +243,8 @@ def calculate_saccade_angle_in_df(events_df: pd.DataFrame) -> pd.DataFrame:
     df = events_df.copy()
     coord_cols = ["sacc_start_x", "sacc_start_y", "sacc_end_x", "sacc_end_y"]
 
-    dx = df['sacc_end_x'] - df['sacc_start_x']
-    dy = df['sacc_end_y'] - df['sacc_start_y']
+    dx = df["sacc_end_x"] - df["sacc_start_x"]
+    dy = df["sacc_end_y"] - df["sacc_start_y"]
     # Flip the sign because the ET origin is top-left, so screen y goes downward.
     dy = -dy
 
@@ -225,16 +252,18 @@ def calculate_saccade_angle_in_df(events_df: pd.DataFrame) -> pd.DataFrame:
         (df["trial_type"] == "saccade")
         & df[coord_cols].notna().all(axis=1)
         & ((dx != 0) | (dy != 0))
-        )
+    )
 
     logger.info(
         f"Calculating saccade angles: {valid.sum()}/{len(df[df['trial_type'] == 'saccade'])} valid saccades. Non-valid saccades will have NaN in the 'sacc_angle' column."
     )
-    df['sacc_angle'] = np.where(valid, np.arctan2(dy, dx) % (2 * np.pi), np.nan)
+    df["sacc_angle"] = np.where(valid, np.arctan2(dy, dx) % (2 * np.pi), np.nan)
     return df
+
 
 # Preprocessing: Annotate blink saccades
 # =============================================================================
+
 
 def annotate_blink_saccades_in_df(
     events_df: pd.DataFrame, window_ms: float, match_eye: bool = True
@@ -260,9 +289,7 @@ def annotate_blink_saccades_in_df(
 
     #  warning if the input don't contain any blinks
     if blinks.empty:
-        logger.warning(
-            "The events dataframe contains no blink events."
-        )
+        logger.warning("The events dataframe contains no blink events.")
     if not sac_mask.any():
         raise ValueError(
             "The events dataframe contains no saccade events; blink saccades cannot be annotated."
@@ -272,7 +299,9 @@ def annotate_blink_saccades_in_df(
     empty = np.empty((0, 2), dtype=float)
     blinks_by_eye = {}
     for eye_val in sorted(blinks["eye"].unique()):
-        sort = blinks.loc[blinks["eye"] == eye_val, ["onset", "end_time"]].to_numpy(dtype=float)
+        sort = blinks.loc[blinks["eye"] == eye_val, ["onset", "end_time"]].to_numpy(
+            dtype=float
+        )
         blinks_by_eye[eye_val] = sort[np.argsort(sort[:, 0], kind="stable")]
 
     # Fallback pool for match_eye=False, also sorted by onset.
@@ -288,7 +317,7 @@ def annotate_blink_saccades_in_df(
 
         near = False
         for blink_start, blink_end in b:
-            if blink_start > win_end:      # sorted by onset -> no later blink can overlap
+            if blink_start > win_end:  # sorted by onset -> no later blink can overlap
                 break
             # Interval overlap: also catches a blink that ENCLOSES the whole window.
             if blink_start <= win_end and blink_end >= win_start:
@@ -309,7 +338,10 @@ def annotate_blink_saccades_in_df(
 # Preprocessing: Annotate matching binocular events
 # =============================================================================
 
-def annotate_matching_binocular_events(events_df, tolerance_ms = 20, select_candidate=True, reset_non_reciprocal_matches=True):
+
+def annotate_matching_binocular_events(
+    events_df, tolerance_ms=20, select_candidate=True, reset_non_reciprocal_matches=True
+):
     """Annotate events whether they have a matching event in the opposite eye.
 
     A candidate must have the same ``trial_type`` and an absolute difference in
@@ -318,7 +350,7 @@ def annotate_matching_binocular_events(events_df, tolerance_ms = 20, select_cand
     smallest sum of absolute onset and end-time differences is selected. If
     ``select_candidate=False``, all candidates and their scores are retained
     when multiple candidates qualify.
-    
+
 
     Parameters
     ----------
@@ -330,7 +362,7 @@ def annotate_matching_binocular_events(events_df, tolerance_ms = 20, select_cand
         Maximum permitted difference, in milliseconds, for both onset and end
         times. Must be non-negative.
     select_candidate: bool, default=True
-        Whether to select the lowest-score candidate when multiple candidates qualify. 
+        Whether to select the lowest-score candidate when multiple candidates qualify.
         If ``False``, all such candidates and their scores are retained.
     reset_non_reciprocal_matches: bool, default=True
          When ``select_candidate=True``, whether to find events that do not have a reciprocal match
@@ -354,12 +386,16 @@ def annotate_matching_binocular_events(events_df, tolerance_ms = 20, select_cand
     """
 
     if not isinstance(tolerance_ms, (int, float)) or tolerance_ms < 0:
-        raise ValueError("Tolerance must be a non-negative value (int or float) in milliseconds.")
+        raise ValueError(
+            "Tolerance must be a non-negative value (int or float) in milliseconds."
+        )
     else:
-        tolerance = tolerance_ms / 1000 # convert to seconds
+        tolerance = tolerance_ms / 1000  # convert to seconds
 
     # Copy original data frame and sort by onset
-    output_df = events_df.copy().sort_values("onset", kind="stable").reset_index(drop=True)
+    output_df = (
+        events_df.copy().sort_values("onset", kind="stable").reset_index(drop=True)
+    )
 
     other_eye = {"L": "R", "R": "L"}
 
@@ -378,9 +414,13 @@ def annotate_matching_binocular_events(events_df, tolerance_ms = 20, select_cand
 
     n = len(output_df)
     output_df["has_match"] = pd.Series([False] * n, index=output_df.index, dtype=bool)
-    output_df["matching_event"] = pd.Series([None] * n, index=output_df.index, dtype=object)
-    output_df["matching_score"] = pd.Series([np.nan] * n, index=output_df.index, dtype=object)
-    
+    output_df["matching_event"] = pd.Series(
+        [None] * n, index=output_df.index, dtype=object
+    )
+    output_df["matching_score"] = pd.Series(
+        [np.nan] * n, index=output_df.index, dtype=object
+    )
+
     # Loop over all events and look for matching candidates in the other eye
     for i, row in output_df.iterrows():
 
@@ -404,11 +444,11 @@ def annotate_matching_binocular_events(events_df, tolerance_ms = 20, select_cand
 
         # If there is no matching candidate continue with the next event
         if len(candidates) == 0:
-            continue  
-            
+            continue
+
         else:
             output_df.loc[i, "has_match"] = True
-            
+
         # If there is only one matching candidate set has_match to True and save the candidate index and matching score
         if len(candidates) == 1:
             output_df.at[i, "matching_event"] = int(candidates[0])
@@ -421,32 +461,33 @@ def annotate_matching_binocular_events(events_df, tolerance_ms = 20, select_cand
                 winner_idx = np.argmin(scores)
                 winner_candidate = int(candidates[winner_idx])
                 winner_score = float(scores[winner_idx])
-    
+
                 output_df.at[i, "matching_event"] = winner_candidate
                 output_df.at[i, "matching_score"] = winner_score
 
             else:
                 output_df.at[i, "matching_event"] = candidates.tolist()
-                output_df.at[i, "matching_score"] = np.round(scores,4).tolist()
+                output_df.at[i, "matching_score"] = np.round(scores, 4).tolist()
 
     # Find matching candidates that are not reciprocal and reset them to has_match = False
     if select_candidate and reset_non_reciprocal_matches:
         selected = output_df["matching_event"].tolist()
         reciprocal = np.zeros(n, dtype=bool)
-    
+
         for i, j in enumerate(selected):
             if j is not None and selected[int(j)] == i:
                 reciprocal[i] = True
-    
+
         output_df.loc[~reciprocal, "has_match"] = False
         output_df.loc[~reciprocal, "matching_event"] = None
         output_df.loc[~reciprocal, "matching_score"] = np.nan
-            
+
     return output_df
 
 
 # Helper functions
 # =============================================================================
+
 
 def deg_to_px(size_deg, screen_distance_mm, px_per_mm):
     """Convert a visual angle in degrees to pixels based on screen distance and pixel density."""
@@ -456,8 +497,9 @@ def deg_to_px(size_deg, screen_distance_mm, px_per_mm):
 
     return size_px
 
+
 def euclidean_distance(fix_1, fix_2):
     """Calculate the Euclidean distance between two fixation points given as dataframe rows."""
-    p1 = np.array([fix_1['fix_avg_x'], fix_1['fix_avg_y']])
-    p2 = np.array([fix_2['fix_avg_x'], fix_2['fix_avg_y']])
+    p1 = np.array([fix_1["fix_avg_x"], fix_1["fix_avg_y"]])
+    p2 = np.array([fix_2["fix_avg_x"], fix_2["fix_avg_y"]])
     return np.linalg.norm(p1 - p2)

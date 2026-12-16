@@ -265,7 +265,9 @@ def fixation_dot_windows(triggers: pd.DataFrame) -> pd.DataFrame:
 
 
 def fixation_cross_accuracy_gaze_contingency(
-    events: pd.DataFrame,
+    samples: pd.DataFrame,
+    triggers: pd.DataFrame,
+    fixations: pd.DataFrame = None,
     target_x=CX,
     target_y=CY,
 ) -> pd.DataFrame:
@@ -277,15 +279,15 @@ def fixation_cross_accuracy_gaze_contingency(
     Accuracy = angular distance (deg) between the samples mean and the fixation dot.
 
     Args:
-        events (pd.DataFrame): output of `preprocess` (samples, fixations and triggers).
+        samples (pd.DataFrame): eye tracking samples.
+        triggers (pd.DataFrame): trigger events.
+        fixations (pd.DataFrame): fixation events (not used by this method, but needed for the function signature to match the other accuracy methods).
         target_x, target_y (float): position of the fixation dot in px. Defaults to the screen centre.
 
     Returns:
         pd.DataFrame: one row per trial; cols = [block, trial, dot_onset, stim_onset, eye,
             gaze_x, gaze_y, accuracy]
     """
-    samples = events[events["trial_type"] == "sample"]
-    triggers = events[events["trial_type"] == "trigger"]
 
     accuracies = []
     for block, trial, dot_onset, stim_onset in fixation_dot_windows(
@@ -348,12 +350,16 @@ def fixation_cross_accuracy_gaze_contingency(
             else:
                 start_time = None
 
+    # TBD: align with the fixations such that the accuracy is assigned to the fixation that overlaps the window (last fixation dot -> stimulus onset)
+
     accuracies_df = pd.DataFrame(accuracies)
     return accuracies_df
 
 
 def fixation_cross_accuracy_largest_overlap(
-    events: pd.DataFrame,
+    triggers: pd.DataFrame,
+    fixations: pd.DataFrame,
+    samples: pd.DataFrame = None,
     target_x=CX,
     target_y=CY,
 ) -> pd.DataFrame:
@@ -366,16 +372,15 @@ def fixation_cross_accuracy_largest_overlap(
     Not checked against the gaze contigency criterion.
 
     Args:
-        events (pd.DataFrame): output of `preprocess` (samples, fixations and triggers).
+        triggers (pd.DataFrame): trigger events.
+        fixations (pd.DataFrame): fixation events.
+        samples (pd.DataFrame): eye tracking samples (not used by this method, but needed for the function signature to match the other accuracy methods).
         target_x, target_y (float): position of the fixation dot in px. Defaults to the screen centre.
 
     Returns:
         pd.DataFrame: one row per trial and eye (block, trial, dot_onset, stim_onset, eye, gaze_x, gaze_y, accuracy,
             plus onset, duration and overlap (s) of the selected fixation)
     """
-    fixations = events[events["trial_type"] == "fixation"]
-    triggers = events[events["trial_type"] == "trigger"]
-
     best_fixations = []
     for block, trial, dot_onset, stim_onset in fixation_dot_windows(
         triggers
@@ -457,12 +462,15 @@ ACCURACY_METHODS = {
 }
 
 
-def compute_accuracy(events: pd.DataFrame, method: str) -> pd.DataFrame:
+def compute_accuracy(
+    events: pd.DataFrame, processed_fixations: pd.DataFrame, method: str
+) -> pd.DataFrame:
     """
     Accuracy at the fixation dot with the chosen method (config.ACCURACY_METHOD).
 
     Args:
         events (pd.DataFrame): output of `preprocess` (samples, fixations and triggers).
+        processed_fixations (pd.DataFrame): preprocessed fixation events.
         method (str): key of ACCURACY_METHODS, e.g. "gaze_contingency".
 
     Returns:
@@ -472,26 +480,37 @@ def compute_accuracy(events: pd.DataFrame, method: str) -> pd.DataFrame:
         raise ValueError(
             f"ACCURACY_METHOD must be one of: {list(ACCURACY_METHODS)}; got '{method}' instead."
         )
-    return ACCURACY_METHODS[method]["function"](events)
+    else:
+        logger.info(f"Computing accuracy with method '{method}'...")
+        if processed_fixations is not None:
+            fixations = processed_fixations
+        else:
+            fixations = events[events["trial_type"] == "fixation"]
+        triggers = events[events["trial_type"] == "trigger"]
+        samples = events[events["trial_type"] == "sample"]
+    return ACCURACY_METHODS[method]["function"](
+        triggers=triggers, fixations=fixations, samples=samples
+    )
 
 
 # =============================================================================
 # Precision
 # =============================================================================
-def compute_precision(events: pd.DataFrame) -> pd.DataFrame:
+def compute_precision(samples: pd.DataFrame, fixations: pd.DataFrame) -> pd.DataFrame:
     """
     Precision per fixation and eye, from the samples within each fixation (onset <= time <= end_time):
         - SD: sqrt(mean(d(sample_i, fixation average)^2))
         - RMS-S2S: sqrt(mean(d(sample_i, sample_i-1)^2))
 
     Args:
-        events (pd.DataFrame): output of `preprocess` (samples, fixations and triggers).
-
+        samples (pd.DataFrame): samples # TBD: which columns must be present? (onset, xpos_left, ypos_left, xpos_right, ypos_right)
+        fixations (pd.DataFrame): fixations #TBD: which columns must be present? (onset, end_time, eye, fix_avg_x, fix_avg_y)
     Returns:
         pd.DataFrame: fixations (incl. block, trial) with additional columns sd_deg, rms_s2s_deg
     """
-    samples = events[events["trial_type"] == "sample"]  # already sorted by time
-    fixations = events[events["trial_type"] == "fixation"]
+    if not samples["onset"].is_monotonic_increasing:
+        samples = samples.sort_values("onset").reset_index(drop=True)
+
     time = samples["onset"].to_numpy()
     gaze = {
         "L": (samples["xpos_left"].to_numpy(), samples["ypos_left"].to_numpy()),
@@ -516,7 +535,7 @@ def compute_precision(events: pd.DataFrame) -> pd.DataFrame:
         )
 
     out = fixations.drop(
-        columns=[*GAZE_CHANNELS, "description"]
+        columns=[*GAZE_CHANNELS, "description"], errors="ignore"
     )  # sample columns are empty for fixations
     out["sd_deg"] = sd
     out["rms_s2s_deg"] = rms

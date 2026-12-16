@@ -154,7 +154,6 @@ QUALITY_INPUT_SUFFIX = "proc-clean_raw.fif"  # file ending incl. extension (.fif
 
 # Output: subfolder of the et-preprocessing output derivative:
 # DATA_ROOT/derivatives/OUTPUT_DERIVATIVE/QUALITY_SUBDIR/sub-XXX/SESSION/OUTPUT_SUBDIR/
-# (+ quality_summary.tsv of all subjects in DATA_ROOT/derivatives/OUTPUT_DERIVATIVE/QUALITY_SUBDIR/)
 QUALITY_SUBDIR = "quality"
 
 # Which gaze data is used for the accuracy at the fixation dot. Options:
