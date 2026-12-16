@@ -4,10 +4,10 @@ report.py: HTML report generation.
 Structure of the generated report:
     Left sidebar navigation + table of contents, and seven sections:
         1. Overview          -> meta + summary statistics (before/after)
-        2. Data Quality      -> data source (file, sampling frequency), accuracy + precision (method, measures, plots)
-        3. Blink             -> blink-saccade flagging, main sequence (highlighted), window
-        4. Fixation Merger   -> eye-trace carousel, algorithm, thresholds, data changes
-        5. Summary Plots     -> 2x3 before/after comparison, 2x3 after merge, dropout note
+        2. Blink             -> blink-saccade flagging, main sequence (highlighted), window
+        3. Fixation Merger   -> eye-trace carousel, algorithm, thresholds, data changes
+        4. Summary Plots     -> 2x3 before/after comparison, 2x3 after merge, dropout note
+        5. Data Quality      -> data source (file, sampling frequency), accuracy + precision (method, measures, plots)
         6. Config            -> collapsible dump of config.py values
         7. References        -> bibliography
 
@@ -552,10 +552,10 @@ def _render_html(
     nav = """
         <nav>
             <a href="#sec-overview">1 · Overview</a>
-            <a href="#sec-quality">2 · Data Quality</a>
-            <a href="#sec-blink">3 · Blink</a>
-            <a href="#sec-merger">4 · Eye-movement selection</a>
-            <a href="#sec-summary">5 · Summary Plots</a>
+            <a href="#sec-blink">2 · Blink</a>
+            <a href="#sec-merger">3 · Eye-movement selection</a>
+            <a href="#sec-summary">4 · Summary Plots</a>
+            <a href="#sec-quality">5 · Data Quality</a>
             <a href="#sec-config">6 · Config</a>
             <a href="#sec-references">7 · References</a>
         </nav>"""
@@ -570,13 +570,8 @@ def _render_html(
             <div class="stats-grid">{stats_grid}</div>
         </section>
 
-        <section id="sec-quality">
-            <h2><span class="sec-num">2</span> · Data Quality</h2>
-            {quality_html}
-        </section>
-
         <section id="sec-blink">
-            <h2><span class="sec-num">3</span> · Blink Saccades</h2>
+            <h2><span class="sec-num">2</span> · Blink Saccades</h2>
             <p class="plot-caption">
                 Saccades that fall within a time window of ±{merge_info['blink_window']:.0f} ms
                 around a blink event are flagged as <strong>blink saccades</strong>
@@ -591,7 +586,7 @@ def _render_html(
         </section>
 
         <section id="sec-merger">
-            <h2><span class="sec-num">4</span> · Fixation Merger</h2>
+            <h2><span class="sec-num">3</span> · Fixation Merger</h2>
             <p class="plot-caption">
                 Two-step procedure following <a href="#sec-references">Hooge et al. (2022)</a>: first, implausibly small
                 saccades (and non-binocular saccades, if BINOCULARITY_CRITERION=True) are dropped; then consecutive fixations of the same eye that are now no longer separated by such a saccade are merged if they are close in time and space. 
@@ -615,7 +610,7 @@ def _render_html(
         </section>
 
         <section id="sec-summary">
-            <h2><span class="sec-num">5</span> · Summary Plots</h2>
+            <h2><span class="sec-num">4</span> · Summary Plots</h2>
             <div class="plot-block">
                 <h3>Summary plots: before vs. after preprocessing</h3>
                 <p class="plot-caption">
@@ -635,6 +630,11 @@ def _render_html(
                 underlying event data.
             </div>
             {dropout_html}
+        </section>
+
+        <section id="sec-quality">
+            <h2><span class="sec-num">5</span> · Data Quality</h2>
+            {quality_html}
         </section>
 
         <section id="sec-config">
@@ -797,7 +797,7 @@ def generate_report(
         "d_sac": n_sac_after - n_sac_before,
     }
 
-    # --- Section 2: data quality ---
+    # --- Section 5: data quality ---
     logger.info("Generating data quality section...")
     quality_html = _render_quality(quality)
 
